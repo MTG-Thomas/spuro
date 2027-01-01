@@ -291,13 +291,28 @@ func (e *Engine) continuations(original model.Session, all []model.Session) []mo
 	}
 	return out
 }
+
+func hasNonblankEvidence(refs []string) bool {
+	for _, ref := range refs {
+		if strings.TrimSpace(ref) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func laterCommand(s model.Session, later []model.Session, i model.Intent, c model.CompletionCriterion) observation {
-	if len(c.Commands) != 1 || s.EndedAt == nil {
-		return observation{reason: "command criterion needs one exact command and ended session"}
+	if len(c.Commands) != 1 || strings.TrimSpace(c.Commands[0]) == "" || s.EndedAt == nil {
+		return observation{reason: "command criterion requires one nonblank command and an ended session"}
 	}
 	for _, child := range later {
 		for _, cmd := range child.Commands {
-			if cmd.ExitCode == nil || *cmd.ExitCode != 0 || cmd.Interrupted || cmd.EndedAt == nil || !cmd.EndedAt.After(*s.EndedAt) || !filepath.IsAbs(cmd.WorkingDir) || cmd.EndedAt.After(time.Now().UTC()) || canonical(cmd.WorkingDir) != canonical(s.WorkingDir) || len(cmd.Evidence) == 0 {
+			if cmd.Command != c.Commands[0] || !hasNonblankEvidence(cmd.Evidence) {
+				continue
+			}
+			if cmd.ExitCode == nil || *cmd.ExitCode != 0 || cmd.Interrupted || cmd.EndedAt == nil ||
+				!cmd.EndedAt.After(*s.EndedAt) || cmd.EndedAt.After(time.Now().UTC()) ||
+				!filepath.IsAbs(cmd.WorkingDir) || canonical(cmd.WorkingDir) != canonical(s.WorkingDir) {
 				continue
 			}
 			bound := false
@@ -306,7 +321,7 @@ func laterCommand(s model.Session, later []model.Session, i model.Intent, c mode
 					bound = true
 				}
 			}
-			if bound && cmd.Command == c.Commands[0] {
+			if bound {
 				return observation{known: true, satisfied: true, evidence: []model.Evidence{{ID: model.ID("session-evidence-", child.ID, cmd.ID), Provider: child.Provider, Operation: "observed-command", Fact: "later linked command passed; does not prove broader goal", Subject: child.ID, Data: map[string]any{"command_id": cmd.ID, "evidence": cmd.Evidence}}}}
 			}
 		}
@@ -341,7 +356,7 @@ func failed(s model.Session, i model.Intent) bool {
 				bound = true
 			}
 		}
-		if bound && len(cmd.Evidence) > 0 {
+		if bound && hasNonblankEvidence(cmd.Evidence) {
 			return cmd.Interrupted || cmd.ExitCode != nil && *cmd.ExitCode != 0
 		}
 	}
@@ -472,7 +487,7 @@ func (e *Engine) Correlate(ctx context.Context, ss []model.Session) Result {
 			cancelled := false
 			for _, child := range later {
 				for _, d := range child.Decisions {
-					if d.SessionID == s.ID && d.IntentID == i.ID && d.Actor == "user" && d.Decision == "cancelled" && len(d.Evidence) > 0 {
+					if d.SessionID == s.ID && d.IntentID == i.ID && d.Actor == "user" && d.Decision == "cancelled" && hasNonblankEvidence(d.Evidence) {
 						cancelled = true
 						ev := model.Evidence{ID: model.ID("session-evidence-", "cancel", child.ID, i.ID), Provider: child.Provider, Operation: "user-decision", Fact: "explicit recorded user cancellation", Subject: i.ID, Data: map[string]any{"session_id": child.ID, "source_evidence": d.Evidence}}
 						a.Evidence = append(a.Evidence, ev.ID)
@@ -529,7 +544,7 @@ func (e *Engine) Correlate(ctx context.Context, ss []model.Session) Result {
 							bound = true
 						}
 					}
-					if !bound || len(cmd.Evidence) == 0 {
+					if !bound || !hasNonblankEvidence(cmd.Evidence) {
 						continue
 					}
 					ev := model.Evidence{ID: model.ID("session-evidence-", "failed", s.ID, cmd.ID), Provider: s.Provider, Operation: "recorded-command", Fact: "recorded failure or interruption; command not rerun", Subject: s.ID, Data: map[string]any{"command_id": cmd.ID, "exit_code": cmd.ExitCode, "interrupted": cmd.Interrupted, "source_evidence": cmd.Evidence}}
