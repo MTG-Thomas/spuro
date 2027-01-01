@@ -30,9 +30,11 @@ shortlist. Session phase timings are instrumented; the reported Windows latency
 has not been independently profiled or reproduced locally.
 
 Offline UNKNOWN reconciliation is covered by synthetic duplicate sightings,
-explicit cancellation, cached commit witnesses, cross-host and ambiguous-scope
-negative cases, incomplete chronology, text-free output, and a CLI test with no
-Git/provider executable on PATH. The laptop-private candidate corpus was not
+explicit cancellation, cached commit, tree and patch matches, cross-host and
+ambiguous-scope negative cases, incomplete chronology, text-free output, and a
+CLI test with no Git/provider executable on PATH. Fixtures cover the first
+matching commit in snapshot order and the difference between exact reachability
+and a cached patch match when the patch ID is missing. The laptop-private candidate corpus was not
 accessible from the implementation host; no claim of validating its 2,165 UNKNOWN
 sightings is made. Existing snapshots can now be reconciled without a new audit.
 
