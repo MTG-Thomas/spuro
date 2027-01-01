@@ -105,14 +105,6 @@ func scope(s *model.Session) string {
 func sameTarget(ref model.IntentRef, sID, iID string) bool {
 	return ref.SessionID == sID && ref.IntentID == iID
 }
-func durable(c model.Commit) bool {
-	for _, v := range c.Classes {
-		if v == model.DurableRef || v == model.RemoteTracking {
-			return true
-		}
-	}
-	return false
-}
 
 // FindUnknowns uses only the supplied snapshot. No filesystem/Git/provider reads.
 func FindUnknowns(ctx context.Context, r *Result) UnknownQueue {
@@ -241,47 +233,7 @@ func FindUnknowns(ctx context.Context, r *Result) UnknownQueue {
 				}
 			}
 		}
-		if r.Native != nil && sc != "" && r.HostID != "" && s.HostID == r.HostID {
-			for _, repo := range r.Native.Repositories {
-				if s.HostID+"\x00"+repo.ID != sc || !repo.Complete || repo.ChangedDuringScan {
-					continue
-				}
-				for _, cg := range i.Completion {
-					for _, criterion := range cg.Criteria {
-						if criterion.Kind != "commit_reachable" && criterion.Kind != "tree_represented" && criterion.Kind != "patch_represented" {
-							continue
-						}
-						if !safeOID(criterion.ExpectedOID, criterion.ExpectedObjectFormat) || criterion.ExpectedObjectFormat != repo.ObjectFormat {
-							continue
-						}
-						targetPatch := ""
-						for _, commit := range repo.Commits {
-							if commit.OID == criterion.ExpectedOID {
-								targetPatch = commit.PatchID
-							}
-						}
-						for _, commit := range repo.Commits {
-							if !durable(commit) {
-								continue
-							}
-							match := false
-							switch criterion.Kind {
-							case "commit_reachable":
-								match = commit.OID == criterion.ExpectedOID
-							case "tree_represented":
-								match = commit.TreeOID == criterion.ExpectedOID
-							case "patch_represented":
-								match = targetPatch != "" && commit.PatchID == targetPatch
-							}
-							if match {
-								g.Matches = append(g.Matches, IntentMatch{Kind: "cached_" + criterion.Kind, RepoID: repo.ID, CriterionID: criterion.ID, OID: commit.OID, Reason: "narrow predicate matches a normal-ref commit in the supplied native snapshot; scope/semantic completion not established", Evidence: criterion.Evidence})
-								break
-							}
-						}
-					}
-				}
-			}
-		}
+		g.addCachedMatches(r, sc, i.Completion)
 		for _, n := range identities[descriptionIdentity(s, i)] {
 			other := records[n]
 			if other.session.ID == s.ID || unknownGroupKey(other.session, other.intent) == key {

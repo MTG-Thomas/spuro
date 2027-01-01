@@ -55,6 +55,68 @@ func TestUnknownDuplicatesFuzzyAndCoverage(t *testing.T) {
 		t.Fatal("coverage hidden")
 	}
 }
+
+func TestUnknownCachedWitnessSelection(t *testing.T) {
+	target := strings.Repeat("a", 40)
+	first := strings.Repeat("b", 40)
+	tree := strings.Repeat("c", 40)
+	witnesses := []model.Commit{
+		{OID: target, TreeOID: tree, PatchID: "p", Classes: []model.Reachability{model.ReflogOnly}},
+		{OID: first, TreeOID: tree, PatchID: "p", Classes: []model.Reachability{model.ReflogOnly, model.RemoteTracking}},
+		{OID: strings.Repeat("d", 40), TreeOID: tree, PatchID: "p", Classes: []model.Reachability{model.DurableRef}},
+	}
+	for _, tc := range []struct{ name, kind, oid, want string }{
+		{"first tree", "tree_represented", tree, first},
+		{"first patch", "patch_represented", target, first},
+		{"reflog alone", "commit_reachable", target, ""},
+		{"remote tracking", "commit_reachable", first, first},
+		{"uncaptured target", "patch_represented", tree, ""},
+		{"unsupported predicate", "literal_in_file", first, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := unknownFixture()
+			r.Sessions = r.Sessions[:1]
+			r.Native = &model.Result{Repositories: []model.Repository{{
+				ID: "repo", Complete: true, ObjectFormat: "sha1", Commits: witnesses,
+			}}}
+			criterion := model.CompletionCriterion{
+				ID: "check", Kind: tc.kind, ExpectedOID: tc.oid, ExpectedObjectFormat: "sha1",
+			}
+			r.Sessions[0].Intents[0].Completion = []model.CriterionGroup{{Criteria: []model.CompletionCriterion{criterion}}}
+			q := FindUnknowns(t.Context(), &r)
+			if len(q.Groups) != 1 {
+				t.Fatalf("got %d groups, want one", len(q.Groups))
+			}
+			got := q.Groups[0].Matches
+			if tc.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("unexpected matches: %+v", got)
+				}
+			} else if len(got) != 1 || got[0].Kind != "cached_"+tc.kind || got[0].OID != tc.want {
+				t.Fatalf("want first matching normal-ref commit %s, got %+v", tc.want, got)
+			}
+		})
+	}
+}
+
+func TestEmptyPatchOnlyProvesExactReachability(t *testing.T) {
+	oid := strings.Repeat("a", 40)
+	repo := model.Repository{ObjectFormat: "sha1", Complete: true, Commits: []model.Commit{
+		{OID: oid, Classes: []model.Reachability{model.DurableRef}},
+	}}
+	criterion := model.CompletionCriterion{
+		Kind: "patch_represented", ExpectedOID: oid, ExpectedObjectFormat: "sha1",
+	}
+	if cachedWitness(&repo, criterion) != nil {
+		t.Fatal("a missing patch ID cannot establish a cached patch match")
+	}
+	var engine Engine
+	got := engine.observeCriterion(t.Context(), &repo, criterion)
+	if !got.known || !got.satisfied || got.equivalent {
+		t.Fatalf("the exact commit is still reachable: %+v", got)
+	}
+}
+
 func TestUnknownExactCancellationAndCachedWitness(t *testing.T) {
 	r := unknownFixture()
 	oid := strings.Repeat("a", 40)

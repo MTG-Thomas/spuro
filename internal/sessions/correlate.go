@@ -116,6 +116,24 @@ func (e *Engine) criterion(ctx context.Context, r *model.Repository, c model.Com
 	e.cache[key] = obs
 	return obs
 }
+
+// firstNormalCommit returns the first matching commit in snapshot order
+// reachable from a durable or remote-tracking ref.
+func firstNormalCommit(commits []model.Commit, matches func(*model.Commit) bool) *model.Commit {
+	for n := range commits {
+		commit := &commits[n]
+		if !matches(commit) {
+			continue
+		}
+		for _, class := range commit.Classes {
+			if class == model.DurableRef || class == model.RemoteTracking {
+				return commit
+			}
+		}
+	}
+	return nil
+}
+
 func (e *Engine) observeCriterion(ctx context.Context, r *model.Repository, c model.CompletionCriterion) observation {
 	if !r.Complete || r.ChangedDuringScan {
 		return observation{reason: "native repository coverage incomplete or changed"}
@@ -125,16 +143,11 @@ func (e *Engine) observeCriterion(ctx context.Context, r *model.Repository, c mo
 		if c.ExpectedObjectFormat != r.ObjectFormat || !safeOID(c.ExpectedOID, r.ObjectFormat) {
 			return observation{reason: "invalid tree ID/object format"}
 		}
-		for _, commit := range r.Commits {
-			durable := false
-			for _, class := range commit.Classes {
-				if class == model.DurableRef || class == model.RemoteTracking {
-					durable = true
-				}
-			}
-			if durable && commit.TreeOID == c.ExpectedOID {
-				return observation{known: true, satisfied: true, equivalent: true, evidence: []model.Evidence{fact(c.Kind, c.ExpectedOID, commit.OID)}}
-			}
+		witness := firstNormalCommit(r.Commits, func(commit *model.Commit) bool {
+			return commit.TreeOID == c.ExpectedOID
+		})
+		if witness != nil {
+			return observation{known: true, satisfied: true, equivalent: true, evidence: []model.Evidence{fact(c.Kind, c.ExpectedOID, witness.OID)}}
 		}
 		return observation{known: true, reason: "no matching tree in scanned normal-ref history"}
 	case "commit_reachable", "patch_represented":
@@ -152,21 +165,13 @@ func (e *Engine) observeCriterion(ctx context.Context, r *model.Repository, c mo
 		if target == nil {
 			return observation{reason: "candidate commit not captured by native scan"}
 		}
-		for _, commit := range r.Commits {
-			durable := false
-			for _, class := range commit.Classes {
-				if class == model.DurableRef || class == model.RemoteTracking {
-					durable = true
-				}
-			}
-			if !durable {
-				continue
-			}
+		witness := firstNormalCommit(r.Commits, func(commit *model.Commit) bool {
 			same := commit.OID == target.OID
 			equivalent := c.Kind == "patch_represented" && target.PatchID != "" && commit.PatchID == target.PatchID
-			if same || equivalent {
-				return observation{known: true, satisfied: true, equivalent: !same, evidence: []model.Evidence{fact(c.Kind, target.OID, commit.OID)}}
-			}
+			return same || equivalent
+		})
+		if witness != nil {
+			return observation{known: true, satisfied: true, equivalent: witness.OID != target.OID, evidence: []model.Evidence{fact(c.Kind, target.OID, witness.OID)}}
 		}
 		return observation{known: true, reason: "no exact/patch witness in scanned normal refs"}
 	case "blob_at_path", "literal_in_file":
