@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +65,130 @@ func timeAt(n int) *time.Time { v := time.Date(2026, 9, 1, n, 0, 0, 0, time.UTC)
 func intent(session, id, kind, path, literal string) model.Intent {
 	return model.Intent{ID: id, SessionID: session, Explicit: true, Files: []string{path}, Completion: []model.CriterionGroup{{Mode: "ALL", Criteria: []model.CompletionCriterion{{ID: id + "-predicate", Kind: kind, Files: []string{path}, Literal: literal}}}}}
 }
+
+func correlateNormalized(t *testing.T, e *Engine, ss ...model.Session) Result {
+	t.Helper()
+	data, err := json.Marshal(NormalizedArtifact{SchemaVersion: 1, Sessions: ss})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := FileSource{Paths: []string{path}, Format: "normalized"}
+	artifacts, err := source.Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := source.ReadSessions(t.Context(), artifacts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.Correlate(t.Context(), imported)
+}
+
+func TestBlankWitnessKeepsDirtyIntentInReview(t *testing.T) {
+	root := t.TempDir()
+	fixtureGit(t, root, "init", "-q", "-b", "main")
+	path := filepath.Join(root, "lab.txt")
+	if err := os.WriteFile(path, []byte("base\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, root, "add", "lab.txt")
+	fixtureGit(t, root, "commit", "-qm", "base")
+	if err := os.WriteFile(path, []byte("unfinished\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	native, err := analyze.Scan(t.Context(), analyze.Options{Roots: []string{root}, Config: config.Defaults(), NoPlugins: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{Native: &native, HostID: "fixture"}
+	const check = "check lab.txt"
+	valid := []string{"receipt"}
+	mixed := []string{"", "receipt", " "}
+	for _, tc := range []struct {
+		name, required, observed string
+		evidence                 []string
+		cancel                   bool
+		want                     model.IntentState
+	}{
+		{"missing evidence", check, check, nil, false, model.IntentDirtyStateRemains},
+		{"blank evidence", check, check, []string{""}, false, model.IntentDirtyStateRemains},
+		{"whitespace evidence", check, check, []string{"\t ", "\u2003"}, false, model.IntentDirtyStateRemains},
+		{"empty command", "", "", valid, false, model.IntentDirtyStateRemains},
+		{"whitespace command", " \t", " \t", valid, false, model.IntentDirtyStateRemains},
+		{"inexact command", check, check + " ", valid, false, model.IntentDirtyStateRemains},
+		{"mixed evidence", check, check, mixed, false, model.IntentCompleted},
+		{"exact command", check, check, valid, false, model.IntentCompleted},
+		{"exact surrounding spaces", " " + check + " ", " " + check + " ", valid, false, model.IntentCompleted},
+		{"missing cancellation evidence", check, "", nil, true, model.IntentDirtyStateRemains},
+		{"blank cancellation evidence", check, "", []string{""}, true, model.IntentDirtyStateRemains},
+		{"whitespace cancellation evidence", check, "", []string{" ", "\n"}, true, model.IntentDirtyStateRemains},
+		{"mixed cancellation evidence", check, "", mixed, true, model.IntentSuperseded},
+		{"explicit cancellation", check, "", valid, true, model.IntentSuperseded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := intent("original", "validate", "command_passed", "lab.txt", "")
+			i.Completion[0].Criteria[0].Commands = []string{tc.required}
+			s := model.Session{ID: "original", HostID: "fixture", WorkingDir: root, EndedAt: timeAt(2), Intents: []model.Intent{i}}
+			later := model.Session{ID: "later", HostID: "fixture", WorkingDir: root, StartedAt: timeAt(3), EndedAt: timeAt(4), Continues: []string{s.ID}}
+			if tc.cancel {
+				later.Decisions = []model.IntentDecision{{SessionID: s.ID, IntentID: i.ID, Actor: "user", Decision: "cancelled", Evidence: tc.evidence}}
+			} else {
+				later.Commands = []model.SessionCommand{{
+					ID: "recorded", Command: tc.observed, WorkingDir: root, ExitCode: new(int), EndedAt: timeAt(4),
+					IntentRefs: []model.IntentRef{{SessionID: s.ID, IntentID: i.ID}}, Evidence: tc.evidence,
+				}}
+			}
+			r := correlateNormalized(t, &e, s, later)
+			a := r.Assessments[0].Intents[0]
+			p := Reconcile(&r)
+			if a.State != tc.want || (len(a.SatisfiedCriteria) > 0) != (tc.want == model.IntentCompleted) {
+				t.Errorf("state %s, satisfied %v; want %s", a.State, a.SatisfiedCriteria, tc.want)
+			}
+			items := p.RuledDown
+			if tc.want == model.IntentDirtyStateRemains {
+				items = p.Review
+				if len(a.RelatedFindings) == 0 || r.Assessments[0].Summary != model.SessionUnresolved {
+					t.Error("missing native finding or unresolved summary for dirty work")
+				}
+			}
+			if len(p.Review)+len(p.RuledDown)+len(p.Candidates) != 1 || len(items) != 1 || items[0].State != tc.want || items[0].IntentID != i.ID {
+				t.Errorf("review %d, ruled down %d, candidates %d; want one %s", len(p.Review), len(p.RuledDown), len(p.Candidates), tc.want)
+			}
+		})
+	}
+}
+
+func TestFailureReviewUsesLastCommandWithEvidence(t *testing.T) {
+	root, native, g := estate(t)
+	e := Engine{Native: native, Git: g, HostID: "fixture"}
+	i := model.Intent{ID: "validate", SessionID: "original", Explicit: true}
+	s := model.Session{ID: i.SessionID, HostID: "fixture", WorkingDir: root, EndedAt: timeAt(2), Intents: []model.Intent{i}}
+	failure := 1
+	s.Commands = []model.SessionCommand{{ID: "failed", IntentIDs: []string{i.ID}, ExitCode: &failure, Evidence: []string{"", " \t"}}}
+	r := correlateNormalized(t, &e, s)
+	if p := Reconcile(&r); len(p.Review) != 0 || len(p.Candidates) != 1 {
+		t.Fatal("blank evidence substantiated a failure")
+	}
+
+	s.Commands[0].Evidence = []string{"", "failure-receipt"}
+	s.Commands = append(s.Commands, model.SessionCommand{ID: "unproven", IntentIDs: []string{i.ID}, ExitCode: new(int), Evidence: []string{" "}})
+	r = correlateNormalized(t, &e, s)
+	p := Reconcile(&r)
+	if len(p.Review) != 1 || p.Review[0].State != model.IntentFailedUnresolved {
+		t.Fatal("blank success evidence hid an observed failure")
+	}
+	for _, ev := range r.Evidence {
+		if ev.Operation == "recorded-command" && ev.Data["command_id"] == "failed" {
+			return
+		}
+	}
+	t.Fatal("missing evidence for the failed command")
+}
+
 func TestIndependentCompletionDirtyAndCancellation(t *testing.T) {
 	root, native, g := estate(t)
 	s := model.Session{ID: "original", HostID: "fixture", WorkingDir: root, StartedAt: timeAt(1), EndedAt: timeAt(2), Coverage: model.UnknownCoverage(), Intents: []model.Intent{

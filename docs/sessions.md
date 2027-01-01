@@ -71,9 +71,11 @@ empty/unsupported criterion never establishes completion. Supported narrow predi
   commit trees and reports snapshot equivalence, not semantic supersession.
 - `patch_represented`: expected commit OID/object format; reuses native stable patch
   IDs to recognize rebased/cherry-picked history. Empty/merge patches stay unknown.
-- `command_passed`: one exact command; requires a later, explicitly linked session
-  in the same checkout, observed zero exit/end time, evidence, and an `intent_refs`
-  entry containing the original `session_id` and `intent_id`. Never runs the command.
+- `command_passed` requires one nonblank command that matches the recorded text
+  exactly, including any surrounding whitespace. The record must come from a
+  later, explicitly linked session in the same checkout and include a zero exit,
+  end time, evidence, and an `intent_refs` entry containing the original
+  `session_id` and `intent_id`. Spuro never runs the command.
 
 Command `intent_ids` bind commands to intents within their own session. Cross-session
 references are qualified `intent_refs`. An intent's `continues` list similarly uses
@@ -82,6 +84,10 @@ checkout continuity; they do not imply every intent was resumed. Missing/overlap
 termination times prevent inferred chains. Later user decisions can supersede a
 specific intent only with a linked, explicit `actor:user`, `decision:cancelled`,
 target session/intent, and evidence. No semantic similarity chaining is attempted.
+
+Command outcomes and user cancellations require at least one nonblank evidence
+reference. Spuro ignores empty or whitespace-only entries when assessing the
+intent and retains the full list in the report.
 
 Sync exports contain text records, not reliable command exit or termination data.
 They yield session inventory and conservative final-assistant TODO/Next/etc candidate
